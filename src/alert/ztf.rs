@@ -1090,7 +1090,8 @@ impl ZtfAlertWorker {
         Ok(())
     }
 
-    /// Writes the staged rows, one insert per table.
+    /// Writes the staged rows, one insert per table. The rows are already a
+    /// batch, so this skips the server's async-insert batching and its wait.
     async fn write_staged_photometry(&mut self) -> Result<(), AlertError> {
         let rows = std::mem::take(&mut self.staged_rows);
         futures::future::try_join_all(
@@ -1098,7 +1099,7 @@ impl ZtfAlertWorker {
                 .iter()
                 .zip(rows)
                 .filter(|(_, rows)| !rows.is_empty())
-                .map(|(table, rows)| self.photometry.insert_json_rows_batched(table.name, rows)),
+                .map(|(table, rows)| self.photometry.insert_json_rows(table.name, rows)),
         )
         .await
         .inspect_err(as_error!())?;
