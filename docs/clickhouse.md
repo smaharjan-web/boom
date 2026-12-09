@@ -17,6 +17,24 @@ simulator, the API and cross-survey matches still read it from
 
 One row per point, with the point's fields as columns under the names they
 have in Mongo, plus `objectId`. The columns are in `src/clickhouse/schema.rs`.
+
+Only the fields the alert carries are stored, at their width in the alert
+(`Float32` where it is a float), compressed with ZSTD, after Delta for `pid`,
+`candid`, `rfid`, `ra` and `dec`. Rows go through `photometry::write_row`,
+which writes each f32 as its f64 and every float without an exponent:
+ClickHouse 25.8 parses about 1% of shortest f32 decimals, the form serde_json
+writes, to a neighboring `Float32`, and many decimals with an exponent to a
+neighboring `Float32` or `Float64`. The fields BOOM derives at
+ingest (`psfFlux`, `psfFluxErr`, `snr_psf`, `apFlux`, `apFluxErr`, `snr_ap` and
+`band`, and for forced photometry `magpsf`, `sigmapsf` and `isdiffpos` too) are
+`ALIAS` columns: computed on read with the same formulas as ingest, to within
+f32 rounding. Writers must leave them out, since ClickHouse rejects a value for
+one, and `SELECT *` returns them only with `asterisk_include_alias_columns = 1`.
+Naming a computed column works in any query.
+
+Tables are created with `IF NOT EXISTS`, so one made with an older schema keeps
+it: drop it to pick up changes.
+
 Each table is a `ReplacingMergeTree` ordered by `(objectId, jd)`: rows with the
 same object and `jd` collapse to the one with the highest `_version`, at merge
 time, so a query that must not double-count reads with `FINAL`:
@@ -33,6 +51,8 @@ earliest alert is the one to keep, because only that one carries `drb`.
 
 Inserts reject unknown keys, so a field in aux without a column fails loudly
 (in `loads_a_processed_alerts_points`, for one) rather than being dropped.
+Copies from aux leave out the computed fields, and `snr`, the name `snr_psf`
+had before #406.
 
 ## How filters read it
 
