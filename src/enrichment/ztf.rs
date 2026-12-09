@@ -80,6 +80,36 @@ pub struct ZtfAlertPhotometry {
     pub programid: i32,
 }
 
+/// The columns [`ZtfAlertPhotometry`] reads from detections and non-detections.
+pub const ALERT_PHOTOMETRY_COLUMNS: [&str; 11] = [
+    "jd",
+    "magpsf",
+    "sigmapsf",
+    "diffmaglim",
+    "psfFlux",
+    "psfFluxErr",
+    "band",
+    "ra",
+    "dec",
+    "snr_psf",
+    "programid",
+];
+
+/// The columns [`ZtfForcedPhotometry`] reads; forced photometry has no `ra`, `dec`.
+pub const FORCED_PHOTOMETRY_COLUMNS: [&str; 11] = [
+    "jd",
+    "magpsf",
+    "sigmapsf",
+    "diffmaglim",
+    "forcediffimflux",
+    "forcediffimfluxunc",
+    "band",
+    "magzpsci",
+    "snr_psf",
+    "programid",
+    "procstatus",
+];
+
 #[serdavro]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Represents ZTF forced photometry data we retrieve from the database
@@ -391,9 +421,27 @@ pub async fn fetch_ztf_lightcurves(
     ids.sort_unstable();
     ids.dedup();
     let (mut detections, mut nondetections, mut forced) = tokio::try_join!(
-        objects_points::<ZtfAlertPhotometry>(ch, &ZTF_PRV_CANDIDATES, &ids, None),
-        objects_points::<ZtfAlertPhotometry>(ch, &ZTF_PRV_NONDETECTIONS, &ids, None),
-        objects_points::<ZtfForcedPhotometry>(ch, &ZTF_FP_HISTS, &ids, None),
+        objects_points::<ZtfAlertPhotometry>(
+            ch,
+            &ZTF_PRV_CANDIDATES,
+            &ids,
+            None,
+            Some(&ALERT_PHOTOMETRY_COLUMNS)
+        ),
+        objects_points::<ZtfAlertPhotometry>(
+            ch,
+            &ZTF_PRV_NONDETECTIONS,
+            &ids,
+            None,
+            Some(&ALERT_PHOTOMETRY_COLUMNS)
+        ),
+        objects_points::<ZtfForcedPhotometry>(
+            ch,
+            &ZTF_FP_HISTS,
+            &ids,
+            None,
+            Some(&FORCED_PHOTOMETRY_COLUMNS)
+        ),
     )?;
     Ok(ids
         .into_iter()
@@ -2377,6 +2425,23 @@ mod enrichment_stamp_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photometry_columns_are_table_columns() {
+        for (table, columns) in [
+            (&ZTF_PRV_CANDIDATES, &ALERT_PHOTOMETRY_COLUMNS),
+            (&ZTF_PRV_NONDETECTIONS, &ALERT_PHOTOMETRY_COLUMNS),
+            (&ZTF_FP_HISTS, &FORCED_PHOTOMETRY_COLUMNS),
+        ] {
+            for column in columns {
+                assert!(
+                    table.columns.iter().any(|c| c.name == *column),
+                    "{} has no {column}",
+                    table.name
+                );
+            }
+        }
+    }
 
     fn sample_classifications() -> ZtfAlertClassifications {
         ZtfAlertClassifications {

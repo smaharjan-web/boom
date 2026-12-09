@@ -325,6 +325,7 @@ impl LightcurveStager {
                             table,
                             object_ids,
                             Some(min_jd - window),
+                            None,
                         )
                         .await
                         .map(|rows| (*name, rows))
