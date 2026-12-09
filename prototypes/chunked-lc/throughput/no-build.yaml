@@ -1,0 +1,8 @@
+# Runs the image already tagged boom-astro/boom:latest instead of rebuilding it.
+services:
+  producer:
+    build: !reset null
+    pull_policy: never
+  # Reached over the compose network only; the host's 6379 is another stack's.
+  valkey:
+    ports: !reset []

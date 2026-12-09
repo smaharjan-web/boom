@@ -1,0 +1,5 @@
+work/
+sample/
+runs/
+.venv/
+__pycache__/

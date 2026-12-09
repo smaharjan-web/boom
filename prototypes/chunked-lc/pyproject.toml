@@ -1,0 +1,6 @@
+[project]
+name = "chunked-lc"
+version = "0.1.0"
+description = "Prototype: chunked, column-encoded light curves in MongoDB"
+requires-python = ">=3.11"
+dependencies = ["numpy>=2", "pyarrow>=17", "zstandard>=0.23", "pymongo>=4.8"]
