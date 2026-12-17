@@ -797,12 +797,19 @@ fn default_api_port() -> u16 {
     4000
 }
 
+fn default_api_host() -> String {
+    "0.0.0.0".to_string()
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct ApiConfig {
     pub domain: String,
     pub auth: AuthConfig,
     #[serde(default = "default_api_port")]
     pub port: u16,
+    /// Address to listen on; 127.0.0.1 keeps the API off other hosts.
+    #[serde(default = "default_api_host")]
+    pub host: String,
     #[serde(default)]
     pub filter_simulation: FilterSimulationConfig,
 }

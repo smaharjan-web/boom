@@ -35,6 +35,7 @@ async fn main() -> std::io::Result<()> {
     let database = build_db_api(&config).await.unwrap();
     let auth = get_auth(&config, &database).await.unwrap();
     let port = config.api.port;
+    let host = config.api.host.clone();
     let deployment_env = std::env::var("BOOM_DEPLOYMENT_ENV").unwrap_or_else(|_| "dev".to_string());
     let instance_id = Uuid::new_v4();
     let tracer_provider = init_tracing(String::from("api"), instance_id, deployment_env.clone())
@@ -309,7 +310,7 @@ async fn main() -> std::io::Result<()> {
                 .wrap(Logger::default()),
         )
     })
-    .bind(("0.0.0.0", port))?
+    .bind((host.as_str(), port))?
     .run()
     .await;
 

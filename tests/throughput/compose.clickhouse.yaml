@@ -6,6 +6,9 @@ services:
     hostname: clickhouse
     expose:
       - "8123"
+    # For services on the host network, as with an external MongoDB.
+    ports:
+      - "127.0.0.1:18124:8123"
     environment:
       CLICKHOUSE_USER: boom
       CLICKHOUSE_PASSWORD: boomthroughput

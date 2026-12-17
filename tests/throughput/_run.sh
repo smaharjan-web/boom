@@ -76,6 +76,13 @@ READ_LATENCY_OBJECTS="${READ_LATENCY_OBJECTS:-0}"
 if [ "$READ_LATENCY_OBJECTS" -gt 0 ]; then
     COMPOSE_CONFIG+=("-f" "$TESTS_DIR/throughput/compose.api.yaml")
 fi
+if [ "${EXTERNAL_MONGO:-false}" = "true" ]; then
+    COMPOSE_CONFIG+=("-f" "$TESTS_DIR/throughput/compose.external-mongo.yaml")
+    if [ "$READ_LATENCY_OBJECTS" -gt 0 ]; then
+        COMPOSE_CONFIG+=("-f" "$TESTS_DIR/throughput/compose.api.external-mongo.yaml")
+    fi
+fi
+DB_NAME="${BOOM_DB_NAME:-boom-benchmarking}"
 
 # Further overrides, colon-separated, e.g. to start from prepared databases.
 if [ -n "${EXTRA_COMPOSE_FILES:-}" ]; then
@@ -116,10 +123,11 @@ run_mongo_query(){
     local query="$1"
     local as_admin="${2:-false}"
     local auth=""
-    if [ "$as_admin" == "true" ]; then
+    if [ "$as_admin" == "true" ] || [ "${EXTERNAL_MONGO:-false}" = "true" ]; then
         auth="/admin?authSource=admin"
     fi
-    docker compose "${COMPOSE_CONFIG[@]}" exec -T mongo mongosh "mongodb://mongoadmin:mongoadminsecret@localhost:27017${auth}" --quiet --eval "$query"
+    # The external login stays in the container's environment, off the command line.
+    docker compose "${COMPOSE_CONFIG[@]}" exec -T mongo sh -c 'mongosh "${MONGO_BASE_URI:-mongodb://mongoadmin:mongoadminsecret@localhost:27017}$0" --quiet --eval "$1"' "$auth" "$query"
 }
 
 # Run a MongoDB count query and return a clean integer string.
@@ -241,7 +249,7 @@ fi
 # -----------------------------
 echo "$(current_datetime) - Waiting for all alerts to be ingested"
 START_TIME=$(date +%s)
-while [ "$(mongo_count "db.getSiblingDB('boom-benchmarking').ZTF_alerts.countDocuments()")" -lt "$EXPECTED_ALERTS" ]; do
+while [ "$(mongo_count "db.getSiblingDB('$DB_NAME').ZTF_alerts.countDocuments()")" -lt "$EXPECTED_ALERTS" ]; do
     CURRENT_TIME=$(date +%s)
     ELAPSED_TIME=$((CURRENT_TIME - START_TIME))
     if [ $ELAPSED_TIME -ge $TIMEOUT_SECS ]; then
@@ -260,7 +268,7 @@ echo "$(current_datetime) - All $EXPECTED_ALERTS alerts ingested in $INGESTION_T
 # -----------------------------
 echo "$(current_datetime) - Waiting for all alerts to be classified"
 START_TIME=$(date +%s)
-while [ "$(mongo_count "db.getSiblingDB('boom-benchmarking').ZTF_alerts.countDocuments({ classifications: { \$exists: true } })")" -lt "$EXPECTED_ALERTS" ]; do
+while [ "$(mongo_count "db.getSiblingDB('$DB_NAME').ZTF_alerts.countDocuments({ classifications: { \$exists: true } })")" -lt "$EXPECTED_ALERTS" ]; do
     CURRENT_TIME=$(date +%s)
     ELAPSED_TIME=$((CURRENT_TIME - START_TIME))
     if [ $ELAPSED_TIME -ge $TIMEOUT_SECS ]; then
@@ -307,7 +315,7 @@ uv run "$TESTS_DIR/throughput/read-kafka-output.py"
 echo "$(current_datetime) - Collecting MongoDB collection stats"
 
 MONGO_RESULT="$({ run_mongo_query '
-const dbName = "boom-benchmarking";
+const dbName = "'"$DB_NAME"'";
 const d = db.getSiblingDB(dbName);
 function collectionStats(name) {
 	const c = d.getCollection(name);
@@ -324,6 +332,8 @@ function collectionStats(name) {
 const collectionNames = d
 	.getCollectionInfos({ type: "collection" })
 	.map((info) => info.name)
+	// An external database also holds the catalogs, too large to count.
+	.filter((n) => !'"${EXTERNAL_MONGO:-false}"' || /^(ZTF_|filters)/.test(n))
 	.sort();
 const out = {
   generated_at_utc: new Date().toISOString(),
@@ -353,6 +363,8 @@ if [ "$CLICKHOUSE" = "true" ]; then
             clickhouse-client --user boom --password boomthroughput --query "$1"
     }
     TABLES=(ztf_prv_candidates ztf_prv_nondetections ztf_fp_hists)
+    SEEDED_VERSION=18446744073709551615
+    SEEDED_ROWS=0
     ARRAYS=(prv_candidates prv_nondetections fp_hists)
     raw_rows() {
         run_clickhouse_query "SELECT sum(rows) FROM system.parts WHERE database = 'boom' AND active" | tr -cd '0-9'
@@ -372,7 +384,7 @@ if [ "$CLICKHOUSE" = "true" ]; then
     echo "$(current_datetime) - ClickHouse settled $(($(date +%s) - START_TIME - 10)) seconds after filtering"
 
     ADDED_JSON="$(run_mongo_query '
-const d = db.getSiblingDB("boom-benchmarking");
+const d = db.getSiblingDB("'"$DB_NAME"'");
 const restored = d.throughput_aux_points.findOne({ _id: "restored" }) || {};
 const totals = { _id: null };
 for (const a of ["prv_candidates", "prv_nondetections", "fp_hists"]) {
@@ -389,11 +401,14 @@ print(JSON.stringify(added));
     MISSING=false
     TABLE_ROWS=()
     for i in 0 1 2; do
-        # FINAL: the distinct points, which is what aux holds.
-        GOT=$(run_clickhouse_query "SELECT count() FROM boom.${TABLES[$i]} FINAL" | tr -cd '0-9')
+        # FINAL: the distinct points, which is what aux holds. A seeded copy's
+        # rows carry the backfill's version, the highest; the night's do not.
+        GOT=$(run_clickhouse_query "SELECT count() FROM boom.${TABLES[$i]} FINAL WHERE _version < $SEEDED_VERSION" | tr -cd '0-9')
+        SEEDED=$(run_clickhouse_query "SELECT count() FROM boom.${TABLES[$i]} WHERE _version = $SEEDED_VERSION" | tr -cd '0-9')
         WANT=$(printf '%s' "$ADDED_JSON" | jq -r ".${ARRAYS[$i]} // empty" 2>/dev/null || true)
-        TABLE_ROWS+=("\"${TABLES[$i]}\": {\"rows\": ${GOT:-0}, \"aux_points_added\": ${WANT:-null}}")
-        echo "$(current_datetime) - ${TABLES[$i]}: $GOT rows, aux added $WANT points"
+        TABLE_ROWS+=("\"${TABLES[$i]}\": {\"rows_added\": ${GOT:-0}, \"rows_seeded\": ${SEEDED:-0}, \"aux_points_added\": ${WANT:-null}}")
+        SEEDED_ROWS=$((SEEDED_ROWS + ${SEEDED:-0}))
+        echo "$(current_datetime) - ${TABLES[$i]}: $GOT rows added, aux added $WANT points"
         if [ -z "$GOT" ] || [ -z "$WANT" ] || [ "$GOT" -lt "$WANT" ]; then MISSING=true; fi
     done
     DROPPED=$(grep -c "clickhouse photometry queue is full" "$LOGS_DIR/scheduler.log" || true)
@@ -402,6 +417,58 @@ print(JSON.stringify(added));
         echo -e "$(current_datetime) - ${RED}ClickHouse is missing points: $DROPPED queue-full warnings, $FAILED failed inserts; see scheduler.log${END}"
     else
         echo -e "$(current_datetime) - ${GREEN}ClickHouse holds every point the night added to aux${END}"
+    fi
+
+    # Timed before the merge below, which leaves tables tidier than a live
+    # deployment keeps them.
+    if [ "$READ_LATENCY_OBJECTS" -gt 0 ]; then
+        echo "$(current_datetime) - Timing object reads of $READ_LATENCY_OBJECTS objects"
+        # A Babamul user with a personal access token, made directly in MongoDB.
+        TOKEN_SECRET=$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')
+        TOKEN_HASH=$(printf '%s' "$TOKEN_SECRET" | sha256sum | cut -d' ' -f1)
+        run_mongo_query "
+    const d = db.getSiblingDB('$DB_NAME');
+    const now = Math.floor(Date.now() / 1000);
+    d.babamul_users.replaceOne({ _id: 'read-latency' }, {
+      _id: 'read-latency', username: 'read-latency', email: 'read-latency@localhost',
+      password_hash: '', activation_code: null, is_activated: true, created_at: now,
+      kafka_credentials: [], password_reset_token_hash: null,
+      password_reset_token_expires_at: null, password_last_changed_at: null,
+      tokens: [{ id: 'read-latency', name: 'read-latency', token_hash: '$TOKEN_HASH',
+                 created_at: now, expires_at: now + 86400, last_used_at: null }]
+    }, { upsert: true });" "true" > /dev/null
+        # Only objects whose whole light curve is in ClickHouse: any, once it was
+        # seeded with the restored history; otherwise those the night created.
+        if [ "${SEEDED_ROWS:-0}" -gt 0 ]; then
+            NEW_ONLY=false
+        else
+            NEW_ONLY=true
+        fi
+        run_mongo_query "
+    const d = db.getSiblingDB('$DB_NAME');
+    const newOnly = $NEW_ONLY ? [
+      { \$lookup: { from: 'throughput_aux_restored_ids', localField: '_id', foreignField: '_id', as: 'restored' } },
+      { \$match: { restored: { \$size: 0 } } },
+    ] : [];
+    d.ZTF_alerts_aux.aggregate([
+      { \$project: { _id: 1 } },
+      ...newOnly,
+      { \$sample: { size: $READ_LATENCY_OBJECTS } },
+      { \$project: { _id: 1 } }
+    ]).forEach(o => print(o._id));" "true" > "$LOGS_DIR/read_latency_objects.txt"
+        SAMPLED=$(wc -l < "$LOGS_DIR/read_latency_objects.txt")
+        echo "$(current_datetime) - Sampled $SAMPLED objects"
+        [ "$SAMPLED" -gt 0 ] || echo -e "$(current_datetime) - ${RED}No objects to time reads on${END}"
+        for concurrency in 1 16; do
+            [ "$SAMPLED" -gt 0 ] || break
+            BABAMUL_TOKEN="bbml_$TOKEN_SECRET" uv run "$TESTS_DIR/throughput/read-latency.py" \
+                --concurrency "$concurrency" \
+                "$LOGS_DIR/read_latency_objects.txt" "$LOGS_DIR/read_latency_c$concurrency.json" ||
+                echo -e "$(current_datetime) - ${RED}Read timing at concurrency $concurrency failed${END}"
+        done
+        # Never left behind, in a database that may not be the benchmark's own.
+        run_mongo_query "db.getSiblingDB('$DB_NAME').babamul_users.deleteOne({ _id: 'read-latency' })" > /dev/null
+        docker compose "${COMPOSE_CONFIG[@]}" logs api-mongo api-clickhouse > "$LOGS_DIR/api.log" 2>&1 || true
     fi
 
     # Merged first, so the sizes are those of settled data.
@@ -428,43 +495,6 @@ print(JSON.stringify(added));
         "$(printf '%s' "$SIZES" | jq -c '.data' 2>/dev/null || echo null)" \
         | jq . > "$LOGS_DIR/clickhouse_stats.json"
     echo "$(current_datetime) - Wrote ClickHouse stats to $LOGS_DIR/clickhouse_stats.json"
-fi
-
-# -----------------------------
-# Time light-curve reads through the API
-# -----------------------------
-if [ "$READ_LATENCY_OBJECTS" -gt 0 ]; then
-    echo "$(current_datetime) - Timing object reads of $READ_LATENCY_OBJECTS new objects"
-    # A Babamul user with a personal access token, made directly in MongoDB.
-    TOKEN_SECRET=$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')
-    TOKEN_HASH=$(printf '%s' "$TOKEN_SECRET" | sha256sum | cut -d' ' -f1)
-    run_mongo_query "
-const d = db.getSiblingDB('boom-benchmarking');
-const now = Math.floor(Date.now() / 1000);
-d.babamul_users.replaceOne({ _id: 'read-latency' }, {
-  _id: 'read-latency', username: 'read-latency', email: 'read-latency@localhost',
-  password_hash: '', activation_code: null, is_activated: true, created_at: now,
-  kafka_credentials: [], password_reset_token_hash: null,
-  password_reset_token_expires_at: null, password_last_changed_at: null,
-  tokens: [{ id: 'read-latency', name: 'read-latency', token_hash: '$TOKEN_HASH',
-             created_at: now, expires_at: now + 86400, last_used_at: null }]
-}, { upsert: true });" "true" > /dev/null
-    # Objects the night created, so ClickHouse holds their whole light curve.
-    run_mongo_query "
-const d = db.getSiblingDB('boom-benchmarking');
-const restored = d.throughput_aux_points.findOne({ _id: 'restored' }) || {};
-d.ZTF_alerts_aux.aggregate([
-  { \$match: { created_at: { \$gt: restored.restored_until || 0 } } },
-  { \$sample: { size: $READ_LATENCY_OBJECTS } },
-  { \$project: { _id: 1 } }
-]).forEach(o => print(o._id));" "true" > "$LOGS_DIR/read_latency_objects.txt"
-    echo "$(current_datetime) - Sampled $(wc -l < "$LOGS_DIR/read_latency_objects.txt") objects"
-    for concurrency in 1 16; do
-        BABAMUL_TOKEN="bbml_$TOKEN_SECRET" uv run "$TESTS_DIR/throughput/read-latency.py" \
-            --concurrency "$concurrency" \
-            "$LOGS_DIR/read_latency_objects.txt" "$LOGS_DIR/read_latency_c$concurrency.json"
-    done
-    docker compose "${COMPOSE_CONFIG[@]}" logs api-mongo api-clickhouse > "$LOGS_DIR/api.log" 2>&1 || true
 fi
 
 # -----------------------------
