@@ -8,6 +8,7 @@ use boom::api::docs::{ApiDoc, BabamulApiDoc};
 use boom::api::email::EmailService;
 use boom::api::observability::request_metrics_middleware;
 use boom::api::routes;
+use boom::clickhouse::{ClickhouseClient, ClickhouseError};
 use boom::conf::{load_dotenv, AppConfig};
 use boom::milvus::MilvusClient;
 use boom::utils::cutouts::CutoutStorage;
@@ -100,6 +101,22 @@ async fn main() -> std::io::Result<()> {
         None
     };
 
+    // Registered only when configured: without it, ZTF light curves are read
+    // from aux.
+    let clickhouse = match ClickhouseClient::new(&config.clickhouse) {
+        Ok(client) => {
+            tracing::info!("ZTF light curves are read from ClickHouse");
+            Some(web::Data::new(client))
+        }
+        Err(ClickhouseError::NotConfigured) => None,
+        Err(e) => {
+            tracing::warn!(
+                "ClickHouse is configured but unusable; reading light curves from aux: {e}"
+            );
+            None
+        }
+    };
+
     let babamul_is_enabled = config.babamul.enabled;
     if babamul_is_enabled {
         tracing::info!("Babamul API endpoints are ENABLED");
@@ -156,6 +173,9 @@ async fn main() -> std::io::Result<()> {
             .app_data(cutout_storages.clone())
             .app_data(analytics.clone())
             .wrap(from_fn(request_metrics_middleware));
+        if let Some(clickhouse) = &clickhouse {
+            app = app.app_data(clickhouse.clone());
+        }
 
         // Conditionally register Babamul endpoints if enabled
         if babamul_is_enabled {

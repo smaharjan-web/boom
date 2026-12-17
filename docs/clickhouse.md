@@ -4,7 +4,7 @@ ClickHouse keeps a copy of ZTF alert photometry, for reads outside the alert
 pipeline. MongoDB is unchanged: the ZTF alert worker writes each alert to
 MongoDB as before, the light curve in `ZTF_alerts_aux` included, and only then
 hands the alert's points to ClickHouse. Nothing in the pipeline reads
-ClickHouse.
+ClickHouse; the API does, for ZTF light curves (see [Reads](#reads)).
 
 | Mongo (`ZTF_alerts_aux`) | ClickHouse table        |
 | ------------------------ | ----------------------- |
@@ -78,6 +78,25 @@ ORDER BY jd
 Repeats reach the table when all of an alert's points are sent. The copy of a
 point from the earliest alert is the one to keep, because only that one
 carries `drb`.
+
+## Reads
+
+With ClickHouse configured, the API reads ZTF light curves from it: the
+Babamul object endpoint, the ZTF match on an LSST object, and the photometry
+`classify` sends a model. Everything else about the object, cross-matches and
+host included, still comes from aux. A failed ClickHouse read falls back to
+aux, with a warning. Without ClickHouse, all of it comes from aux.
+
+ClickHouse holds only what was written since it was set up, so an older
+object's light curve there is partial until the history is copied in.
+
+Reads take the latest copy of each point with `LIMIT 1 BY jd` rather than
+`FINAL`, which would merge every part of the table to answer one object.
+
+`tests/throughput/run.py --clickhouse --read-latency N` times object reads
+after a run, against an API reading from MongoDB and one reading from
+ClickHouse, on N objects the night created: those are whole in both, where an
+object with restored history is not.
 
 ## Running it
 

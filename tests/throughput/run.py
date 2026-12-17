@@ -88,12 +88,23 @@ parser.add_argument(
     default=False,
 )
 parser.add_argument(
+    "--read-latency",
+    type=int,
+    default=0,
+    metavar="N",
+    help="With --clickhouse: after the run, time object reads of N of the night's "
+    "new objects against an API reading light curves from MongoDB and one reading "
+    "them from ClickHouse.",
+)
+parser.add_argument(
     "--timeout",
     type=int,
     default=300,
     help="Number of seconds to wait before considering the benchmark a failure.",
 )
 args = parser.parse_args()
+if args.read_latency and not args.clickhouse:
+    parser.error("--read-latency needs --clickhouse")
 hosts = {
     "mongo": "mongo",
     "redis": "valkey",
@@ -143,6 +154,14 @@ with open(
     os.path.join(args.boom_repo_dir, "tests", "throughput", "config.yaml"), "w"
 ) as f:
     yaml.safe_dump(config, f, default_flow_style=False, sort_keys=False)
+
+if args.read_latency:
+    config["clickhouse"]["password"] = ""
+    with open(
+        os.path.join(args.boom_repo_dir, "tests", "throughput", "config.mongo-reads.yaml"),
+        "w",
+    ) as f:
+        yaml.safe_dump(config, f, default_flow_style=False, sort_keys=False)
 
 # Reformat filter for insertion into database
 with open(
@@ -204,6 +223,7 @@ os.environ["BOOM_REPO_ROOT"] = os.path.abspath(args.boom_repo_dir)
 os.environ["TIMEOUT_SECS"] = str(args.timeout)
 os.environ["BOOM_CUTOUTS_STORAGE__TYPE"] = args.cutouts_storage_type
 os.environ["BOOM_THROUGHPUT_CLICKHOUSE"] = "true" if args.clickhouse else "false"
+os.environ["READ_LATENCY_OBJECTS"] = str(args.read_latency)
 cmd = [
     "bash",
     os.path.join(args.boom_repo_dir, "tests", "throughput", "_run.sh"),

@@ -72,6 +72,10 @@ CLICKHOUSE="${BOOM_THROUGHPUT_CLICKHOUSE:-false}"
 if [ "$CLICKHOUSE" = "true" ]; then
     COMPOSE_CONFIG+=("-f" "$TESTS_DIR/throughput/compose.clickhouse.yaml")
 fi
+READ_LATENCY_OBJECTS="${READ_LATENCY_OBJECTS:-0}"
+if [ "$READ_LATENCY_OBJECTS" -gt 0 ]; then
+    COMPOSE_CONFIG+=("-f" "$TESTS_DIR/throughput/compose.api.yaml")
+fi
 
 # Further overrides, colon-separated, e.g. to start from prepared databases.
 if [ -n "${EXTRA_COMPOSE_FILES:-}" ]; then
@@ -424,6 +428,43 @@ print(JSON.stringify(added));
         "$(printf '%s' "$SIZES" | jq -c '.data' 2>/dev/null || echo null)" \
         | jq . > "$LOGS_DIR/clickhouse_stats.json"
     echo "$(current_datetime) - Wrote ClickHouse stats to $LOGS_DIR/clickhouse_stats.json"
+fi
+
+# -----------------------------
+# Time light-curve reads through the API
+# -----------------------------
+if [ "$READ_LATENCY_OBJECTS" -gt 0 ]; then
+    echo "$(current_datetime) - Timing object reads of $READ_LATENCY_OBJECTS new objects"
+    # A Babamul user with a personal access token, made directly in MongoDB.
+    TOKEN_SECRET=$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    TOKEN_HASH=$(printf '%s' "$TOKEN_SECRET" | sha256sum | cut -d' ' -f1)
+    run_mongo_query "
+const d = db.getSiblingDB('boom-benchmarking');
+const now = Math.floor(Date.now() / 1000);
+d.babamul_users.replaceOne({ _id: 'read-latency' }, {
+  _id: 'read-latency', username: 'read-latency', email: 'read-latency@localhost',
+  password_hash: '', activation_code: null, is_activated: true, created_at: now,
+  kafka_credentials: [], password_reset_token_hash: null,
+  password_reset_token_expires_at: null, password_last_changed_at: null,
+  tokens: [{ id: 'read-latency', name: 'read-latency', token_hash: '$TOKEN_HASH',
+             created_at: now, expires_at: now + 86400, last_used_at: null }]
+}, { upsert: true });" "true" > /dev/null
+    # Objects the night created, so ClickHouse holds their whole light curve.
+    run_mongo_query "
+const d = db.getSiblingDB('boom-benchmarking');
+const restored = d.throughput_aux_points.findOne({ _id: 'restored' }) || {};
+d.ZTF_alerts_aux.aggregate([
+  { \$match: { created_at: { \$gt: restored.restored_until || 0 } } },
+  { \$sample: { size: $READ_LATENCY_OBJECTS } },
+  { \$project: { _id: 1 } }
+]).forEach(o => print(o._id));" "true" > "$LOGS_DIR/read_latency_objects.txt"
+    echo "$(current_datetime) - Sampled $(wc -l < "$LOGS_DIR/read_latency_objects.txt") objects"
+    for concurrency in 1 16; do
+        BABAMUL_TOKEN="bbml_$TOKEN_SECRET" uv run "$TESTS_DIR/throughput/read-latency.py" \
+            --concurrency "$concurrency" \
+            "$LOGS_DIR/read_latency_objects.txt" "$LOGS_DIR/read_latency_c$concurrency.json"
+    done
+    docker compose "${COMPOSE_CONFIG[@]}" logs api-mongo api-clickhouse > "$LOGS_DIR/api.log" 2>&1 || true
 fi
 
 # -----------------------------

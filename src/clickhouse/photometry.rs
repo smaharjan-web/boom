@@ -1,7 +1,7 @@
 //! Alert photometry rows: one per point, keyed by `(objectId, jd)`.
 
 use super::{client::ClickhouseClient, client::ClickhouseError, schema::Table};
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -88,6 +88,50 @@ pub async fn object_rows(
                 ch.qualified(table.name)
             ),
             &[("oid", object_id)],
+        )
+        .await?;
+    Ok(body
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?)
+}
+
+/// An object's points in `table`, oldest first, each the copy a merge would
+/// keep. `programid` limits them to that program.
+pub async fn read_points<T: DeserializeOwned>(
+    ch: &ClickhouseClient,
+    table: &Table,
+    object_id: &str,
+    programid: Option<i32>,
+) -> Result<Vec<T>, ClickhouseError> {
+    let columns: Vec<String> = table
+        .columns
+        .iter()
+        .map(|c| format!("`{}`", c.name))
+        .collect();
+    let programid = programid.map(|p| p.to_string());
+    let mut params = vec![("oid", object_id)];
+    if let Some(p) = &programid {
+        params.push(("programid", p.as_str()));
+    }
+    // LIMIT 1 BY keeps the highest `_version` without FINAL's merge of every
+    // part, and reads only the object's granules.
+    let body = ch
+        .query(
+            &format!(
+                "SELECT {} FROM {} WHERE objectId = {{oid:String}}{} \
+                 ORDER BY jd, _version DESC LIMIT 1 BY jd \
+                 FORMAT JSONEachRow \
+                 SETTINGS output_format_json_quote_64bit_integers = 0",
+                columns.join(", "),
+                ch.qualified(table.name),
+                if programid.is_some() {
+                    " AND programid = {programid:Int32}"
+                } else {
+                    ""
+                },
+            ),
+            &params,
         )
         .await?;
     Ok(body

@@ -107,7 +107,8 @@ fi
 # The restored points per light curve: what the night adds to aux is the end
 # count less these, and is what ClickHouse should receive.
 mongosh "mongodb://mongoadmin:mongoadminsecret@mongo:27017/$DB_NAME?authSource=admin" --quiet --eval '
-const totals = { _id: "restored" };
+// Objects created after this are the night's own, whole in ClickHouse too.
+const totals = { _id: "restored", restored_until: { $max: "$created_at" } };
 for (const a of ["prv_candidates", "prv_nondetections", "fp_hists"]) {
   totals[a] = { $sum: { $size: { $ifNull: ["$" + a, []] } } };
 }
