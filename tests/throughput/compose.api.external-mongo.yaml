@@ -1,0 +1,12 @@
+# The read-latency APIs on the host network, with an external MongoDB; each
+# listens on the port its config names.
+x-api-external: &api-external
+  network_mode: host
+  networks: !reset []
+  ports: !reset []
+  environment:
+    BOOM_DATABASE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?Variable not set}
+    BOOM_CUTOUTS_STORAGE__PASSWORD: ${BOOM_CUTOUTS_STORAGE__PASSWORD:?Variable not set}
+services:
+  api-mongo: *api-external
+  api-clickhouse: *api-external

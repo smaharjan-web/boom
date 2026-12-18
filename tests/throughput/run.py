@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+from urllib.parse import quote
 
 import pandas as pd
 import yaml
@@ -88,34 +89,103 @@ parser.add_argument(
     default=False,
 )
 parser.add_argument(
+    "--read-latency",
+    type=int,
+    default=0,
+    metavar="N",
+    help="After the run, time object reads of N of the night's objects against an "
+    "API reading light curves from MongoDB and, with --clickhouse, one reading them "
+    "from ClickHouse.",
+)
+parser.add_argument(
+    "--read-latency-objects",
+    metavar="FILE",
+    help="Time reads of the objectIds in FILE, one per line, rather than a sample: "
+    "an earlier run's read_latency_objects.txt, so that two runs read the same objects.",
+)
+parser.add_argument(
     "--timeout",
     type=int,
     default=300,
     help="Number of seconds to wait before considering the benchmark a failure.",
 )
+external = parser.add_argument_group(
+    "external MongoDB",
+    "Benchmark against a running MongoDB holding the production catalogs, "
+    "crossmatching against them as --prod-config does. Its ZTF_alerts*, "
+    "ZTF_alerts_aux and filters are dropped and rewritten; mongo-init refuses if "
+    "they hold anything the benchmark did not write. The containers that use it "
+    "share the host's network. The login is MONGO_USER/MONGO_PASS from the "
+    "environment or --env-file; the password never reaches disk.",
+)
+external.add_argument("--external-mongo", action="store_true", default=False)
+external.add_argument("--mongo-host", default="127.0.0.1")
+external.add_argument("--mongo-port", type=int, default=27017)
+external.add_argument("--mongo-db", default="boom")
+external.add_argument("--env-file", default=".env")
+external.add_argument("--prod-config", default="config/prod/umn/config.yaml")
+external.add_argument(
+    "--exclude-catalogs",
+    nargs="*",
+    default=[],
+    help="Catalogs dropped from the production crossmatch.",
+)
 args = parser.parse_args()
-hosts = {
-    "mongo": "mongo",
-    "redis": "valkey",
-    "kafka": "broker",
-}
-ports = {
-    "mongo": 27017,
-    "redis": 6379,
-    "kafka": 29092,
-}
+if args.read_latency_objects:
+    args.read_latency_objects = os.path.abspath(args.read_latency_objects)
+    with open(args.read_latency_objects) as f:
+        args.read_latency = sum(1 for line in f if line.strip())
+    if not args.read_latency:
+        parser.error(f"{args.read_latency_objects} lists no objects")
+
+
+def mongo_login() -> tuple[str, str]:
+    values = dict(os.environ)
+    path = os.path.join(args.boom_repo_dir, args.env_file)
+    if "MONGO_PASS" not in values and os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep and not key.startswith("#"):
+                    values.setdefault(key.strip(), value.strip().strip("'\""))
+    if not values.get("MONGO_USER") or not values.get("MONGO_PASS"):
+        parser.error(f"--external-mongo needs MONGO_USER and MONGO_PASS (env or {path})")
+    return values["MONGO_USER"], values["MONGO_PASS"]
+
+
+if args.external_mongo:
+    if args.cutouts_storage_type != "mongo":
+        parser.error("--external-mongo only supports --cutouts-storage-type mongo")
+    mongo_username, mongo_password = mongo_login()
+    db_name = args.mongo_db
+    # On the host network, Kafka, Valkey and ClickHouse are their published ports.
+    hosts = {"mongo": args.mongo_host, "redis": "localhost", "kafka": "localhost"}
+    ports = {"mongo": args.mongo_port, "redis": 6379, "kafka": 9092}
+    clickhouse_url = "http://localhost:18124"
+else:
+    mongo_username, mongo_password = "mongoadmin", "mongoadminsecret"
+    db_name = "boom-benchmarking"
+    hosts = {"mongo": "mongo", "redis": "valkey", "kafka": "broker"}
+    ports = {"mongo": 27017, "redis": 6379, "kafka": 29092}
+    clickhouse_url = "http://clickhouse:8123"
+# An external password reaches the containers only through the environment.
+config_password = "" if args.external_mongo else mongo_password
 with open(os.path.join(args.boom_repo_dir, "config.yaml"), "r") as f:
     config = yaml.safe_load(f)
 config["database"]["host"] = hosts["mongo"]
 config["database"]["port"] = ports["mongo"]
-config["database"]["name"] = "boom-benchmarking"
-config["database"]["password"] = "mongoadminsecret"
+config["database"]["name"] = db_name
+config["database"]["username"] = mongo_username
+config["database"]["password"] = config_password
 config["redis"]["host"] = hosts["redis"]
 config["redis"]["port"] = ports["redis"]
 config["kafka"]["consumer"]["ztf"]["server"] = f"{hosts['kafka']}:{ports['kafka']}"
 config["kafka"]["consumer"]["ztf"]["group_id"] = "throughput-benchmarking"
 config["kafka"]["producer"]["server"] = f"{hosts['kafka']}:{ports['kafka']}"
-config["api"]["port"] = 4000
+# The API that reads light curves from ClickHouse; config.mongo-reads.yaml's
+# reads them from MongoDB.
+config["api"]["port"] = 14002
+config["api"]["host"] = "127.0.0.1"
 config["api"]["auth"]["secret_key"] = "1234"
 config["api"]["auth"]["admin_password"] = "adminsecret"
 config["cutouts_storage"]["type"] = args.cutouts_storage_type
@@ -126,12 +196,13 @@ if args.cutouts_storage_type == "s3":
     config["cutouts_storage"]["cache"]["ttl_seconds"] = args.cache_ttl_seconds
     config["cutouts_storage"]["cache"]["max_memory"] = args.cache_max_memory
 elif args.cutouts_storage_type == "mongo":
-    config["cutouts_storage"]["host"] = "mongo"
-    config["cutouts_storage"]["name"] = "boom-benchmarking"
-    config["cutouts_storage"]["username"] = "mongoadmin"
-    config["cutouts_storage"]["password"] = "mongoadminsecret"
+    config["cutouts_storage"]["host"] = hosts["mongo"]
+    config["cutouts_storage"]["port"] = ports["mongo"]
+    config["cutouts_storage"]["name"] = db_name
+    config["cutouts_storage"]["username"] = mongo_username
+    config["cutouts_storage"]["password"] = config_password
 if args.clickhouse:
-    config["clickhouse"]["url"] = "http://clickhouse:8123"
+    config["clickhouse"]["url"] = clickhouse_url
     config["clickhouse"]["password"] = "boomthroughput"
 else:
     config["clickhouse"]["password"] = ""
@@ -139,10 +210,33 @@ config["babamul"]["enabled"] = True
 config["workers"]["ztf"]["alert"]["n_workers"] = args.n_alert_workers
 config["workers"]["ztf"]["enrichment"]["n_workers"] = args.n_enrichment_workers
 config["workers"]["ztf"]["filter"]["n_workers"] = args.n_filter_workers
+crossmatch_catalogs = []
+if args.external_mongo:
+    with open(os.path.join(args.boom_repo_dir, args.prod_config), "r") as f:
+        prod_crossmatch = yaml.safe_load(f)["crossmatch"]["ztf"]
+    config["crossmatch"]["ztf"] = {
+        name: entry
+        for name, entry in prod_crossmatch.items()
+        if entry is not None and name not in args.exclude_catalogs
+    }
+    crossmatch_catalogs = list(config["crossmatch"]["ztf"])
+    print(
+        f"Crossmatching against {len(crossmatch_catalogs)} catalogs: "
+        + ", ".join(crossmatch_catalogs)
+    )
 with open(
     os.path.join(args.boom_repo_dir, "tests", "throughput", "config.yaml"), "w"
 ) as f:
     yaml.safe_dump(config, f, default_flow_style=False, sort_keys=False)
+
+if args.read_latency:
+    config["clickhouse"]["password"] = ""
+    config["api"]["port"] = 14001
+    with open(
+        os.path.join(args.boom_repo_dir, "tests", "throughput", "config.mongo-reads.yaml"),
+        "w",
+    ) as f:
+        yaml.safe_dump(config, f, default_flow_style=False, sort_keys=False)
 
 # Reformat filter for insertion into database
 with open(
@@ -195,6 +289,7 @@ logs_dir = os.path.join(
         f"ne={args.n_enrichment_workers}-"
         f"nf={args.n_filter_workers}-"
         f"gpu={gpus}"
+        + (f"-xmatch={len(crossmatch_catalogs)}cat" if args.external_mongo else "")
         + ("-clickhouse" if args.clickhouse else "")
     ),
 )
@@ -204,6 +299,22 @@ os.environ["BOOM_REPO_ROOT"] = os.path.abspath(args.boom_repo_dir)
 os.environ["TIMEOUT_SECS"] = str(args.timeout)
 os.environ["BOOM_CUTOUTS_STORAGE__TYPE"] = args.cutouts_storage_type
 os.environ["BOOM_THROUGHPUT_CLICKHOUSE"] = "true" if args.clickhouse else "false"
+os.environ["READ_LATENCY_OBJECTS"] = str(args.read_latency)
+os.environ["READ_LATENCY_OBJECTS_FILE"] = args.read_latency_objects or ""
+os.environ["BOOM_DB_NAME"] = db_name
+if args.external_mongo:
+    os.environ["EXTERNAL_MONGO"] = "true"
+    os.environ["MONGO_BASE_URI"] = (
+        f"mongodb://{quote(mongo_username, safe='')}:{quote(mongo_password, safe='')}"
+        f"@{args.mongo_host}:{args.mongo_port}"
+    )
+    # compose.external-mongo.yaml hands these to the services that connect.
+    os.environ["BOOM_DATABASE__PASSWORD"] = mongo_password
+    os.environ["BOOM_CUTOUTS_STORAGE__PASSWORD"] = mongo_password
+    os.environ["CROSSMATCH_CATALOGS"] = ",".join(crossmatch_catalogs)
+else:
+    for name in ("EXTERNAL_MONGO", "MONGO_BASE_URI", "CROSSMATCH_CATALOGS"):
+        os.environ.pop(name, None)
 cmd = [
     "bash",
     os.path.join(args.boom_repo_dir, "tests", "throughput", "_run.sh"),

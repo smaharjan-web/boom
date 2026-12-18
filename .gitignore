@@ -17,6 +17,7 @@ scripts/convert2onnx/models_input/
 scripts/convert2onnx/models_output/
 .env
 tests/throughput/config.yaml
+tests/throughput/config.mongo-reads.yaml
 tests/throughput/cats150.filter.json
 logs
 *.jsonl

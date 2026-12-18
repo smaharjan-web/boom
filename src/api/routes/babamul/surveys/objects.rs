@@ -5,6 +5,11 @@ use crate::alert::{
 use crate::api::models::response;
 use crate::api::routes::babamul::surveys::alerts::{EnrichedLsstAlert, EnrichedZtfAlert};
 use crate::api::routes::babamul::BabamulUser;
+use crate::clickhouse::{
+    photometry::read_points,
+    schema::{ZTF_FP_HISTS, ZTF_PRV_CANDIDATES, ZTF_PRV_NONDETECTIONS},
+    ClickhouseClient,
+};
 use crate::enrichment::models::{
     classify_with_service, find_model_spec, HyraxInput, HyraxPredictError, HYRAX_MODELS,
 };
@@ -15,13 +20,77 @@ use crate::utils::spatial::Coordinates;
 use crate::utils::tns::{photometry_for_matches, TnsPhotometry};
 use actix_web::{get, post, web, HttpResponse};
 use futures::TryStreamExt;
-use mongodb::{bson::doc, Collection, Database};
+use mongodb::{
+    bson::{doc, Document},
+    Collection, Database,
+};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use utoipa::ToSchema;
 
 static ZTF_PREFIX_REGEX: OnceLock<Regex> = OnceLock::new();
+
+/// Public ZTF alerts, the only ZTF photometry these endpoints return.
+const ZTF_PUBLIC: i32 = 1;
+
+/// The first ZTF aux object matching `filter`, with only its public points.
+/// With ClickHouse configured its light curves come from there, and from aux
+/// if that read fails, since aux holds every point.
+async fn find_ztf_object(
+    aux: &Collection<ZtfObject>,
+    ch: Option<&ClickhouseClient>,
+    mut filter: Document,
+) -> Result<Option<ZtfObject>, mongodb::error::Error> {
+    if let Some(ch) = ch {
+        let Some(mut object) = aux
+            .find_one(filter)
+            .projection(doc! { "prv_candidates": 0, "prv_nondetections": 0, "fp_hists": 0 })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let id = object.object_id.as_str();
+        let (detections, nondetections, forced) = futures::join!(
+            read_points(ch, &ZTF_PRV_CANDIDATES, id, Some(ZTF_PUBLIC)),
+            read_points(ch, &ZTF_PRV_NONDETECTIONS, id, Some(ZTF_PUBLIC)),
+            read_points(ch, &ZTF_FP_HISTS, id, Some(ZTF_PUBLIC)),
+        );
+        match (detections, nondetections, forced) {
+            (Ok(detections), Ok(nondetections), Ok(forced)) => {
+                object.prv_candidates = detections;
+                object.prv_nondetections = nondetections;
+                object.fp_hists = forced;
+                return Ok(Some(object));
+            }
+            (detections, nondetections, forced) => {
+                let error = [detections.err(), nondetections.err(), forced.err()]
+                    .into_iter()
+                    .flatten()
+                    .next();
+                tracing::warn!(
+                    object = id,
+                    error = ?error,
+                    "could not read light curves from clickhouse; reading them from aux"
+                );
+                filter = doc! { "_id": id };
+            }
+        }
+    }
+    let mut object = aux.find_one(filter).await?;
+    if let Some(object) = &mut object {
+        object
+            .prv_candidates
+            .retain(|c| c.prv_candidate.programid == ZTF_PUBLIC);
+        object
+            .prv_nondetections
+            .retain(|c| c.prv_candidate.programid == ZTF_PUBLIC);
+        object
+            .fp_hists
+            .retain(|c| c.fp_hist.programid == ZTF_PUBLIC);
+    }
+    Ok(object)
+}
 static ZTF_NO_PREFIX_REGEX: OnceLock<Regex> = OnceLock::new();
 static LSST_PREFIX_REGEX: OnceLock<Regex> = OnceLock::new();
 
@@ -170,6 +239,7 @@ pub async fn get_object(
     path: web::Path<(Survey, String)>,
     current_user: Option<web::ReqData<BabamulUser>>,
     db: web::Data<Database>,
+    ch: Option<web::Data<ClickhouseClient>>,
 ) -> HttpResponse {
     // TODO: implement permissions for Babamul users, so we
     // can constrain access to certain surveys' datapoints
@@ -248,11 +318,12 @@ pub async fn get_object(
             classifications_history.reverse();
 
             // Get crossmatches and light curve data from aux collection
-            let aux_entry = match aux_collection
-                .find_one(doc! {
-                    "_id": &object_id,
-                })
-                .await
+            let aux_entry = match find_ztf_object(
+                &aux_collection,
+                ch.as_ref().map(|ch| ch.get_ref()),
+                doc! { "_id": &object_id },
+            )
+            .await
             {
                 Ok(entry) => match entry {
                     Some(doc) => doc,
@@ -319,22 +390,9 @@ pub async fn get_object(
                 object_id: object_id.clone(),
                 candidate: newest_alert.candidate,
                 properties: newest_alert.properties,
-                // Limit photometry to programid 1 (public ZTF alerts)
-                prv_candidates: aux_entry
-                    .prv_candidates
-                    .into_iter()
-                    .filter(|c| c.prv_candidate.programid == 1)
-                    .collect(),
-                prv_nondetections: aux_entry
-                    .prv_nondetections
-                    .into_iter()
-                    .filter(|c| c.prv_candidate.programid == 1)
-                    .collect(),
-                fp_hists: aux_entry
-                    .fp_hists
-                    .into_iter()
-                    .filter(|c| c.fp_hist.programid == 1)
-                    .collect(),
+                prv_candidates: aux_entry.prv_candidates,
+                prv_nondetections: aux_entry.prv_nondetections,
+                fp_hists: aux_entry.fp_hists,
                 classifications: newest_alert.classifications,
                 classifications_history,
                 cross_matches: serde_json::json!(aux_entry.cross_matches),
@@ -407,14 +465,17 @@ pub async fn get_object(
 
             // Get the nearest ZtfObject if any. We use a near query on the aux collection
             let (ra, dec) = aux_entry.coordinates.get_radec();
-            let nearest_ztf = match ztf_aux_collection
-                .find_one(doc! {
+            let nearest_ztf = match find_ztf_object(
+                &ztf_aux_collection,
+                ch.as_ref().map(|ch| ch.get_ref()),
+                doc! {
                     "coordinates.radec_geojson": {
                         "$nearSphere": [ra - 180.0, dec],
                         "$maxDistance": LSST_ZTF_XMATCH_RADIUS,
                     },
-                })
-                .await
+                },
+            )
+            .await
             {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -434,22 +495,9 @@ pub async fn get_object(
                             object_id: ztf_obj.object_id,
                             ra: ztf_radec.0,
                             dec: ztf_radec.1,
-                            // Limit photometry to programid 1 (public ZTF alerts)
-                            prv_candidates: ztf_obj
-                                .prv_candidates
-                                .into_iter()
-                                .filter(|c| c.prv_candidate.programid == 1)
-                                .collect(),
-                            prv_nondetections: ztf_obj
-                                .prv_nondetections
-                                .into_iter()
-                                .filter(|c| c.prv_candidate.programid == 1)
-                                .collect(),
-                            fp_hists: ztf_obj
-                                .fp_hists
-                                .into_iter()
-                                .filter(|c| c.fp_hist.programid == 1)
-                                .collect(),
+                            prv_candidates: ztf_obj.prv_candidates,
+                            prv_nondetections: ztf_obj.prv_nondetections,
+                            fp_hists: ztf_obj.fp_hists,
                             distance_arcsec: flare::spatial::great_circle_distance(
                                 ra,
                                 dec,
@@ -1179,6 +1227,7 @@ struct ScoredLsstAlert {
 /// The object's light curve and cross-matches, from its aux document.
 async fn fetch_object_photometry(
     db: &Database,
+    ch: Option<&ClickhouseClient>,
     survey: &Survey,
     object_id: &str,
 ) -> Result<(serde_json::Value, serde_json::Value), HttpResponse> {
@@ -1187,29 +1236,16 @@ async fn fetch_object_photometry(
 
     match survey {
         Survey::Ztf => {
-            let aux: ZtfObject = db
-                .collection("ZTF_alerts_aux")
-                .find_one(aux_filter)
+            let aux = find_ztf_object(&db.collection("ZTF_alerts_aux"), ch, aux_filter)
                 .await
                 .map_err(aux_lookup_error(object_id))?
                 .ok_or_else(not_found)?;
 
-            // Limit photometry to programid 1 (public ZTF alerts), as the object
-            // endpoint does.
             Ok((
                 serde_json::json!({
-                    "prv_candidates": aux.prv_candidates
-                        .into_iter()
-                        .filter(|c| c.prv_candidate.programid == 1)
-                        .collect::<Vec<_>>(),
-                    "prv_nondetections": aux.prv_nondetections
-                        .into_iter()
-                        .filter(|c| c.prv_candidate.programid == 1)
-                        .collect::<Vec<_>>(),
-                    "fp_hists": aux.fp_hists
-                        .into_iter()
-                        .filter(|c| c.fp_hist.programid == 1)
-                        .collect::<Vec<_>>(),
+                    "prv_candidates": aux.prv_candidates,
+                    "prv_nondetections": aux.prv_nondetections,
+                    "fp_hists": aux.fp_hists,
                 }),
                 serde_json::json!(aux.cross_matches),
             ))
@@ -1294,11 +1330,12 @@ async fn fetch_brightest_alert(
 /// alert and cross-matches as metadata.
 async fn fetch_hyrax_object_inputs(
     db: &Database,
+    ch: Option<&ClickhouseClient>,
     survey: &Survey,
     object_id: &str,
 ) -> Result<HyraxInput, HttpResponse> {
     let (photometry, alert) = futures::join!(
-        fetch_object_photometry(db, survey, object_id),
+        fetch_object_photometry(db, ch, survey, object_id),
         fetch_brightest_alert(db, survey, object_id),
     );
     let (photometry, cross_matches) = photometry?;
@@ -1360,6 +1397,7 @@ pub async fn classify_object(
     path: web::Path<(Survey, String)>,
     query: web::Json<ClassifyObjectQuery>,
     db: web::Data<Database>,
+    ch: Option<web::Data<ClickhouseClient>>,
 ) -> HttpResponse {
     let (survey, object_id) = path.into_inner();
     let model_id = query.into_inner().model;
@@ -1379,7 +1417,14 @@ pub async fn classify_object(
     // Nothing else is checked before the run: a model whose service is not running
     // fails below, with the reason the service gives, rather than being refused here.
 
-    let input = match fetch_hyrax_object_inputs(&db, &survey, &object_id).await {
+    let input = match fetch_hyrax_object_inputs(
+        &db,
+        ch.as_ref().map(|ch| ch.get_ref()),
+        &survey,
+        &object_id,
+    )
+    .await
+    {
         Ok(input) => input,
         Err(response) => return response,
     };
@@ -1411,5 +1456,146 @@ pub async fn classify_object(
             tracing::error!(model = spec.id, %error, "Hyrax inference failed");
             response::internal_error(&format!("error running model {}: {}", spec.id, error))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        alert::AlertWorker,
+        clickhouse::{
+            photometry::{encode_rows, version_now},
+            schema::{ensure_tables, ZTF_TABLES},
+        },
+        conf::AppConfig,
+        utils::testing::{
+            drop_alert_from_collections, ztf_alert_worker, AlertRandomizer, TEST_CONFIG_FILE,
+        },
+    };
+
+    /// Equal, but for floats within f32 rounding: ClickHouse computes the
+    /// derived fields on read.
+    fn assert_close(a: &serde_json::Value, b: &serde_json::Value, path: &str) {
+        use serde_json::Value::*;
+        match (a, b) {
+            (Number(x), Number(y)) if x.is_f64() || y.is_f64() => {
+                let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+                assert!(
+                    (x - y).abs() <= 1e-5 * x.abs().max(y.abs()),
+                    "{path}: {x} != {y}"
+                );
+            }
+            (Object(x), Object(y)) => {
+                let mut keys: Vec<_> = x.keys().chain(y.keys()).collect();
+                keys.dedup();
+                for k in keys {
+                    assert_close(&x[k], &y[k], &format!("{path}.{k}"));
+                }
+            }
+            (Array(x), Array(y)) => {
+                assert_eq!(x.len(), y.len(), "{path}");
+                for (i, (x, y)) in x.iter().zip(y).enumerate() {
+                    assert_close(x, y, &format!("{path}[{i}]"));
+                }
+            }
+            _ => assert_eq!(a, b, "{path}"),
+        }
+    }
+
+    fn light_curves(object: &ZtfObject) -> serde_json::Value {
+        serde_json::json!({
+            "prv_candidates": object.prv_candidates,
+            "prv_nondetections": object.prv_nondetections,
+            "fp_hists": object.fp_hists,
+        })
+    }
+
+    /// ClickHouse gives the same public light curves as aux, and aux answers
+    /// when ClickHouse cannot.
+    #[tokio::test]
+    async fn ztf_light_curves_match_aux() {
+        let mut worker = ztf_alert_worker().await;
+        let (candid, object_id, _, _, bytes) =
+            AlertRandomizer::new_randomized(Survey::Ztf).get().await;
+        worker.process_alert(&bytes).await.unwrap();
+
+        let config = AppConfig::from_path(TEST_CONFIG_FILE).unwrap();
+        let ch = ClickhouseClient::new(&config.clickhouse).unwrap();
+        ensure_tables(&ch, &ZTF_TABLES).await.unwrap();
+        let db = config.build_db().await.unwrap();
+        let aux: Collection<ZtfObject> = db.collection("ZTF_alerts_aux");
+        let filter = doc! { "_id": &object_id };
+
+        // A point from another program, which neither source may return.
+        let mut full = aux.find_one(filter.clone()).await.unwrap().unwrap();
+        let mut private = full.prv_candidates[0].clone();
+        private.prv_candidate.programid = 2;
+        private.prv_candidate.jd += 0.5;
+        aux.update_one(
+            filter.clone(),
+            doc! { "$push": { "prv_candidates": mongodb::bson::to_bson(&private).unwrap() } },
+        )
+        .await
+        .unwrap();
+        full.prv_candidates.push(private);
+
+        let version = version_now();
+        let rows = [
+            encode_rows(
+                &object_id,
+                version,
+                full.prv_candidates.iter().map(|p| p.stored()),
+            ),
+            encode_rows(
+                &object_id,
+                version,
+                full.prv_nondetections.iter().map(|p| p.stored()),
+            ),
+            encode_rows(
+                &object_id,
+                version,
+                full.fp_hists.iter().map(|p| p.stored()),
+            ),
+        ];
+        for (table, rows) in ZTF_TABLES.iter().zip(rows) {
+            let rows = rows.unwrap();
+            if !rows.is_empty() {
+                ch.insert_json_rows(table.name, rows).await.unwrap();
+            }
+        }
+
+        let from_aux = find_ztf_object(&aux, None, filter.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_aux.prv_candidates.len(), full.prv_candidates.len() - 1);
+        assert!(from_aux
+            .prv_candidates
+            .iter()
+            .all(|c| c.prv_candidate.programid == 1));
+
+        let from_ch = find_ztf_object(&aux, Some(&ch), filter.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_close(&light_curves(&from_ch), &light_curves(&from_aux), "");
+        assert_eq!(
+            serde_json::to_value(&from_ch.cross_matches).unwrap(),
+            serde_json::to_value(&from_aux.cross_matches).unwrap()
+        );
+
+        let mut unreachable = config.clickhouse.clone();
+        unreachable.url = "http://127.0.0.1:1".to_string();
+        let unreachable = ClickhouseClient::new(&unreachable).unwrap();
+        let fallback = find_ztf_object(&aux, Some(&unreachable), filter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(light_curves(&fallback), light_curves(&from_aux));
+
+        drop_alert_from_collections(candid, &Survey::Ztf)
+            .await
+            .unwrap();
     }
 }

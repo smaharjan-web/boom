@@ -260,6 +260,10 @@ services:
       BOOM_MILVUS__USERNAME: ${BOOM_MILVUS__USERNAME:-}
       BOOM_MILVUS__PASSWORD: ${BOOM_MILVUS__PASSWORD:-}
       BOOM_MILVUS__DATABASE: ${BOOM_MILVUS__DATABASE:-}
+      # ZTF light curves are read from ClickHouse when the password is set; see
+      # docs/clickhouse.md.
+      BOOM_CLICKHOUSE__URL: ${BOOM_CLICKHOUSE__URL:-http://clickhouse:8123}
+      BOOM_CLICKHOUSE__PASSWORD: ${BOOM_CLICKHOUSE__PASSWORD:-}
       BOOM_BABAMUL__WEBAPP_URL: ${BOOM_BABAMUL__WEBAPP_URL:-}
       # Base URL of the TEMPO inference service; blank means tempo-inference below.
       TEMPO_SERVICE_URL: ${TEMPO_SERVICE_URL:-}

@@ -896,9 +896,12 @@ pub struct ZtfAliases {
 pub struct ZtfObject {
     #[serde(rename = "_id")]
     pub object_id: String,
+    // `default` so a read that projects the light curves out still parses.
+    #[serde(default)]
     pub prv_candidates: Vec<ZtfPrvCandidate>,
     #[serde(default)]
     pub prv_nondetections: Vec<ZtfPrvCandidate>,
+    #[serde(default)]
     pub fp_hists: Vec<ZtfForcedPhot>,
     pub cross_matches: Option<HashMap<String, Vec<Document>>>,
     /// `None` when host association is disabled in the config.
