@@ -1,4 +1,4 @@
-# Two APIs on the same data, to time light-curve reads: one reads them from
+# APIs on the same data, to time light-curve reads: one reads them from
 # MongoDB, the other from ClickHouse. Bound to localhost for read-latency.py.
 x-api: &api
   image: boom-astro/boom:latest
@@ -19,8 +19,6 @@ x-api: &api
   depends_on:
     mongo-init:
       condition: service_completed_successfully
-    clickhouse:
-      condition: service_healthy
 services:
   api-mongo:
     <<: *api
@@ -33,7 +31,14 @@ services:
       - ${BOOM_REPO_ROOT:?Variable not set}/tests/throughput/config.mongo-reads.yaml:/app/config.yaml
   api-clickhouse:
     <<: *api
+    # Started only with ClickHouse, which _run.sh turns on with --profile.
+    profiles: [clickhouse]
     hostname: api-clickhouse
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
     ports:
       - "127.0.0.1:14002:14002"
     volumes:

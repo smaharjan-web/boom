@@ -1,5 +1,5 @@
 """Times a Babamul object read against the API reading light curves from
-MongoDB and the one reading them from ClickHouse, on the same objects."""
+MongoDB and, if asked, the one reading them from ClickHouse, on the same objects."""
 # /// script
 # requires-python = ">=3.13,<3.15"
 # dependencies = ["httpx"]
@@ -19,12 +19,18 @@ parser.add_argument("object_ids", help="File with one objectId per line.")
 parser.add_argument("output", help="Where to write the results as JSON.")
 parser.add_argument("--concurrency", type=int, default=1)
 parser.add_argument("--warmup", type=int, default=50, help="Untimed reads per API first.")
+parser.add_argument(
+    "--apis",
+    default="mongo,clickhouse",
+    help="Comma-separated APIs to time, from mongo and clickhouse.",
+)
 args = parser.parse_args()
 
-APIS = {
-    "mongo": f"http://127.0.0.1:{os.environ.get('API_MONGO_PORT', '14001')}",
-    "clickhouse": f"http://127.0.0.1:{os.environ.get('API_CLICKHOUSE_PORT', '14002')}",
+PORTS = {
+    "mongo": os.environ.get("API_MONGO_PORT", "14001"),
+    "clickhouse": os.environ.get("API_CLICKHOUSE_PORT", "14002"),
 }
+APIS = {name: f"http://127.0.0.1:{PORTS[name]}" for name in args.apis.split(",")}
 TOKEN = os.environ["BABAMUL_TOKEN"]
 CURVES = ("prv_candidates", "prv_nondetections", "fp_hists")
 
@@ -75,7 +81,7 @@ async def main():
             await run(client, name, object_ids[: args.warmup])
         # Alternated, so neither API always reads what the other just cached.
         timed = {}
-        for name in ("mongo", "clickhouse", "mongo", "clickhouse"):
+        for name in [*APIS] * 2:
             wall_s, results = await run(client, name, object_ids)
             timed.setdefault(name, []).append((wall_s, results))
 
@@ -83,12 +89,14 @@ async def main():
     for name, passes in timed.items():
         out[name] = summary(passes[-1][0], passes[-1][1])
     counts = {name: passes[-1][1] for name, passes in timed.items()}
-    differing = [i for i in object_ids if counts["mongo"][i][1] != counts["clickhouse"][i][1]]
+    first = next(iter(counts.values()))
     out["points_per_object_mean"] = round(
-        statistics.fmean(sum(r[1]) for r in counts["mongo"].values()), 1
+        statistics.fmean(sum(r[1]) for r in first.values()), 1
     )
-    out["objects_with_different_points"] = len(differing)
-    out["examples_with_different_points"] = differing[:10]
+    if len(counts) > 1:
+        differing = [i for i in object_ids if len({tuple(c[i][1]) for c in counts.values()}) > 1]
+        out["objects_with_different_points"] = len(differing)
+        out["examples_with_different_points"] = differing[:10]
 
     with open(args.output, "w") as f:
         json.dump(out, f, indent=2)

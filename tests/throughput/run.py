@@ -93,9 +93,15 @@ parser.add_argument(
     type=int,
     default=0,
     metavar="N",
-    help="With --clickhouse: after the run, time object reads of N of the night's "
-    "new objects against an API reading light curves from MongoDB and one reading "
-    "them from ClickHouse.",
+    help="After the run, time object reads of N of the night's objects against an "
+    "API reading light curves from MongoDB and, with --clickhouse, one reading them "
+    "from ClickHouse.",
+)
+parser.add_argument(
+    "--read-latency-objects",
+    metavar="FILE",
+    help="Time reads of the objectIds in FILE, one per line, rather than a sample: "
+    "an earlier run's read_latency_objects.txt, so that two runs read the same objects.",
 )
 parser.add_argument(
     "--timeout",
@@ -125,8 +131,12 @@ external.add_argument(
     help="Catalogs dropped from the production crossmatch.",
 )
 args = parser.parse_args()
-if args.read_latency and not args.clickhouse:
-    parser.error("--read-latency needs --clickhouse")
+if args.read_latency_objects:
+    args.read_latency_objects = os.path.abspath(args.read_latency_objects)
+    with open(args.read_latency_objects) as f:
+        args.read_latency = sum(1 for line in f if line.strip())
+    if not args.read_latency:
+        parser.error(f"{args.read_latency_objects} lists no objects")
 
 
 def mongo_login() -> tuple[str, str]:
@@ -290,6 +300,7 @@ os.environ["TIMEOUT_SECS"] = str(args.timeout)
 os.environ["BOOM_CUTOUTS_STORAGE__TYPE"] = args.cutouts_storage_type
 os.environ["BOOM_THROUGHPUT_CLICKHOUSE"] = "true" if args.clickhouse else "false"
 os.environ["READ_LATENCY_OBJECTS"] = str(args.read_latency)
+os.environ["READ_LATENCY_OBJECTS_FILE"] = args.read_latency_objects or ""
 os.environ["BOOM_DB_NAME"] = db_name
 if args.external_mongo:
     os.environ["EXTERNAL_MONGO"] = "true"
